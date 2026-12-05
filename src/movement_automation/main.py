@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import cv2
@@ -42,6 +43,37 @@ class MockTracker:
         x, y = int(u * width), int(y2 * height)
         return DetectionResult(label=target_label, u_norm=u, y2_norm=y2,
                                bbox=[x - 40, y - 80, x + 40, y], conf=1.0)
+
+
+class InferenceWorker:
+    """Run one detector job at a time without queueing camera frames."""
+
+    def __init__(self, tracker, executor):
+        self.tracker = tracker
+        self.executor = executor
+        self.pending = None
+
+    def idle(self):
+        return self.pending is None or self.pending.done()
+
+    def set_targets(self, labels):
+        self.pending = self.executor.submit(self.tracker.set_targets, labels)
+        return self.pending
+
+    def submit(self, frame, label, captured_at, reset):
+        self.pending = self.executor.submit(self.detect, frame.copy(), label, captured_at, reset)
+
+    def detect(self, frame, label, captured_at, reset):
+        if reset:
+            self.tracker.reset_tracking()
+        detection = self.tracker.detect(frame, label)
+        return captured_at, detection, self.tracker.miss_frames
+
+    def take_result(self):
+        if self.pending is None or not self.pending.done():
+            return None
+        pending, self.pending = self.pending, None
+        return pending.result()
 
 
 class Controller:
@@ -141,12 +173,13 @@ class Controller:
         try:
             tracker = MockTracker() if self.mock else vision.MarkerlessTracker()
             logger = EpisodeLogger(upload=not self.mock)
-            with RobotBridge(mock_mode=self.mock) as robot:
+            with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="robot-vision") as executor,
+                  RobotBridge(mock_mode=self.mock) as robot):
                 with self.lock:
                     self.robot = robot
                     self.status = "Ready"
                 try:
-                    self.control_loop(robot, tracker, logger)
+                    self.control_loop(robot, InferenceWorker(tracker, executor), logger)
                 finally:
                     with self.lock:
                         try:
@@ -158,21 +191,22 @@ class Controller:
             log.exception("Robot control thread stopped")
             self.stop(f"Stopped on error: {exc}")
 
-    def control_loop(self, robot, tracker, logger):
+    def control_loop(self, robot, inference, logger):
         period = 1 / config.CONTROL_HZ
         deadline = time.monotonic()
         episode = None
         while not self.shutdown.is_set():
             with self.lock:
                 running = self.running
-                if running and episode is None:
+                begin_episode = running and episode is None and inference.idle()
+                if begin_episode:
                     self.recording = True
                     plan = self.plan
             try:
                 if running:
-                    if episode is None:
-                        episode = Episode(plan, robot, tracker, logger)
-                    complete = episode.tick(self)
+                    if begin_episode:
+                        episode = Episode(plan, robot, inference, logger)
+                    complete = episode is not None and episode.tick(self)
                     if complete:
                         with self.lock:
                             if not self.stopped.is_set():
@@ -216,18 +250,17 @@ class Controller:
 
 
 class Episode:
-    def __init__(self, plan, robot, tracker, logger):
-        self.plan, self.robot, self.tracker, self.logger = plan, robot, tracker, logger
+    def __init__(self, plan, robot, inference, logger):
+        self.plan, self.robot, self.inference, self.logger = plan, robot, inference, logger
         self.id = uuid4().hex
         self.index = 0
         self.retries = 0
         self.entered = False
         self.locked_gripper = None
         self.last_tick = time.monotonic()
-        self.tracker.set_targets(list(dict.fromkeys(
+        self.target_setup = self.inference.set_targets(list(dict.fromkeys(
             s.target_label.strip() for s in plan.steps if s.target_label and s.target_label.strip()
         )))
-        self.logger.start_episode(self.id, plan)
 
     def move(self, preset, keep_gripper=False):
         if self.motion is None:
@@ -241,11 +274,19 @@ class Episode:
         return complete
 
     def tick(self, controller):
+        if self.target_setup is not None:
+            if not self.target_setup.done():
+                return False
+            self.inference.take_result()
+            self.logger.start_episode(self.id, self.plan)
+            self.target_setup = None
+            self.last_tick = time.monotonic()
         now = time.monotonic()
         elapsed = now - self.last_tick
         self.last_tick = now
         step = self.plan.steps[self.index]
         arm, frames = self.robot.get_observation()
+        captured_at = time.monotonic()
         human = step.primitive == "human_teleop_record"
         if not self.entered:
             self.entered = True
@@ -256,7 +297,9 @@ class Episode:
             if self.locked_gripper is not None:
                 self.held_arm["arm_gripper.pos"] = self.locked_gripper
             if step.primitive in DRIVE_STOPS:
-                self.tracker.reset_tracking()
+                self.reset_tracking = True
+                self.drive_result = None
+                self.drive_velocity = ZERO
                 vision.reset_ibvs()
 
         camera = config.GRIPPER_CAM_KEY if human else CAMERAS[step.camera_source]
@@ -274,12 +317,10 @@ class Episode:
             if done and step.preset != "CARRY":
                 self.locked_gripper = None
         elif step.primitive in DRIVE_STOPS:
-            detection = self.tracker.detect(frame, step.target_label.strip())
-            vx, vy, omega, done = vision.compute_ibvs_cmd(
-                detection, self.tracker.miss_frames, config.U_GOAL, threshold
-            )
-            self.robot.send_command(self.held_arm, *((vx, vy, omega) if not done else ZERO))
+            detection, done = self.drive(frame, step.target_label.strip(), threshold, captured_at)
             progress = min(0.99, detection.y2_norm / threshold) if detection else 0.0
+            if self.drive_result is None:
+                status = "Waiting for fresh detection"
         elif human:
             with controller.lock:
                 event = controller.human_event
@@ -349,6 +390,25 @@ class Episode:
             return False
         self.logger.finish_and_upload({"retries": self.retries})
         return True
+
+    def drive(self, frame, label, threshold, captured_at):
+        result = self.inference.take_result()
+        now = time.monotonic()
+        done = False
+        if self.drive_result and now - self.drive_result[0] > config.MAX_DETECTION_AGE_S:
+            self.drive_result = None
+            self.drive_velocity = ZERO
+            vision.reset_ibvs()
+        if result and now - result[0] <= config.MAX_DETECTION_AGE_S:
+            self.drive_result = result
+            _, detection, misses = result
+            vx, vy, omega, done = vision.compute_ibvs_cmd(detection, misses, config.U_GOAL, threshold)
+            self.drive_velocity = ZERO if done else (vx, vy, omega)
+        self.robot.send_command(self.held_arm, *self.drive_velocity)
+        if not done and self.inference.pending is None:
+            self.inference.submit(frame, label, captured_at, self.reset_tracking)
+            self.reset_tracking = False
+        return (self.drive_result[1] if self.drive_result else None), done
 
     def drop(self, now):
         if self.stage is None:

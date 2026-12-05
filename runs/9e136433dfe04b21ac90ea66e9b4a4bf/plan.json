@@ -1,0 +1,76 @@
+{
+  "task_summary": "Fetch the black box and drop it in the cardboard box.",
+  "estimated_auto_pct": 90,
+  "steps": [
+    {
+      "step_id": 1,
+      "mode": "AUTO",
+      "primitive": "move_arm_preset",
+      "target_label": null,
+      "camera_source": "base",
+      "preset": "TRAVEL",
+      "skill_name": null,
+      "reason": "Tuck arm so the base can drive safely."
+    },
+    {
+      "step_id": 2,
+      "mode": "AUTO",
+      "primitive": "drive_to_object",
+      "target_label": "black box",
+      "camera_source": "base",
+      "preset": null,
+      "skill_name": null,
+      "reason": "Driving and visual alignment are routine."
+    },
+    {
+      "step_id": 3,
+      "mode": "AUTO",
+      "primitive": "move_arm_preset",
+      "target_label": null,
+      "camera_source": "gripper",
+      "preset": "PRE_GRASP",
+      "skill_name": null,
+      "reason": "Hover over the object for the operator."
+    },
+    {
+      "step_id": 4,
+      "mode": "HUMAN_RECORD",
+      "primitive": "human_teleop_record",
+      "target_label": "black box",
+      "camera_source": "gripper",
+      "preset": null,
+      "skill_name": "grasp_black_box",
+      "reason": "Contact-rich grasp: this is the data we want."
+    },
+    {
+      "step_id": 5,
+      "mode": "AUTO",
+      "primitive": "move_arm_preset",
+      "target_label": null,
+      "camera_source": "gripper",
+      "preset": "CARRY",
+      "skill_name": null,
+      "reason": "Lift into a stable carry pose."
+    },
+    {
+      "step_id": 6,
+      "mode": "AUTO",
+      "primitive": "drive_to_box",
+      "target_label": "cardboard box",
+      "camera_source": "gripper",
+      "preset": null,
+      "skill_name": null,
+      "reason": "Gripper cam sees past the held object."
+    },
+    {
+      "step_id": 7,
+      "mode": "AUTO",
+      "primitive": "drop_and_backup",
+      "target_label": "cardboard box",
+      "camera_source": "gripper",
+      "preset": "DROP",
+      "skill_name": null,
+      "reason": "A simple drop needs no human."
+    }
+  ]
+}
