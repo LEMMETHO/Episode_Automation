@@ -1,0 +1,8 @@
+{
+  "name": "so101_stationary",
+  "platform": "Stationary SO-101 leader/follower arm",
+  "cameras": ["gripper_rgb"],
+  "autonomous_primitives": ["move_arm_preset"],
+  "human_skills": ["human_teleop_record"],
+  "dry_run_only": true
+}
