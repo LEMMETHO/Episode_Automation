@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
-from ultralytics import YOLOE
 
 from . import config
 from .schemas import DetectionResult
@@ -21,6 +20,8 @@ class MarkerlessTracker:
     """YOLOE text-prompt tracker with smoothed normalized image coordinates."""
 
     def __init__(self, model_path: str = "yoloe-11s-seg.pt") -> None:
+        from ultralytics import YOLOE
+
         self.model = YOLOE(model_path)
         self.device, self.half = self._select_device()
         self._target_labels: list[str] = []
@@ -50,6 +51,10 @@ class MarkerlessTracker:
             self.model.set_classes(normalized_labels, text_embeddings)
         self._ema_u = None
         self._ema_y2 = None
+        self.miss_frames = 0
+
+    def reset_tracking(self) -> None:
+        self._ema_u = self._ema_y2 = None
         self.miss_frames = 0
 
     def detect(self, frame_bgr: np.ndarray, target_label: str, conf: float = 0.25) -> DetectionResult | None:
@@ -149,6 +154,11 @@ def draw_overlay(
 
 
 _arrival_count: int = 0
+
+
+def reset_ibvs() -> None:
+    global _arrival_count
+    _arrival_count = 0
 
 
 def compute_ibvs_cmd(

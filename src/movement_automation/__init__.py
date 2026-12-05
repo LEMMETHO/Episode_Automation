@@ -1,2 +1,7 @@
+"""LeKiwi hybrid robot data collection."""
+
+
 def main() -> None:
-    print("Hello from movement-automation!")
+    from .main import main as run
+
+    run()

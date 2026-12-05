@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 
 import cv2
-from alloy import storage
 from mcap.writer import Writer
 
 from . import config
@@ -44,6 +43,8 @@ def _write_json(path, value):
 
 def _upload(folder, episode_id):
     try:
+        from alloy import storage
+
         with storage.connect() as store:
             store.upload_folder(folder, path=f"{config.ALLOY_PREFIX}/{episode_id}")
     except Exception:
@@ -53,7 +54,8 @@ def _upload(folder, episode_id):
 class EpisodeLogger:
     """Call log_tick once per 30 Hz control tick, with BGR camera frames."""
 
-    def __init__(self, runs_dir="runs"):
+    def __init__(self, runs_dir="runs", *, upload=True):
+        self._upload_enabled = upload
         self._runs = Path(runs_dir).absolute()
         self._lock = threading.Lock()
         self._writer = None
@@ -191,4 +193,15 @@ class EpisodeLogger:
             finally:
                 self._stream.close()
                 self._writer = None
-            threading.Thread(target=_upload, args=(folder, self._run.name), daemon=True).start()
+            if self._upload_enabled:
+                threading.Thread(target=_upload, args=(folder, self._run.name), daemon=True).start()
+
+    def abort_episode(self):
+        """Finalize the local recording without uploading an interrupted run."""
+        with self._lock:
+            if self._writer is not None:
+                try:
+                    self._writer.finish()
+                finally:
+                    self._stream.close()
+                    self._writer = None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from threading import RLock
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -85,6 +86,8 @@ class RobotBridge:
         self.host_camera_rgb = host_camera_rgb
         self._resources = ExitStack()
         self._closed = False
+        self._command_lock = RLock()
+        self._stopped = False
         self._takeover_start = None
         self._client = self._leader = None
         if mock_mode:
@@ -131,36 +134,65 @@ class RobotBridge:
         self._check_open()
         pose = read_joints(arm_joints)
         action = {**pose, "x.vel": _finite(vx), "y.vel": _finite(vy), "theta.vel": _finite(omega)}
+        with self._command_lock:
+            if not self._stopped:
+                self._send_action(action, pose)
+
+    def _send_action(self, action, pose):
         if not self.mock_mode:
             self._client.send_action(action)
         self.last_command = action
         self._hold = pose
         self._takeover_start = None
 
-    def move_arm_smooth(self, target_preset: str, keep_gripper: bool = False, duration_s: float = 1.2):
-        """Move to a recorded pose, keeping the base stationary throughout."""
+    def enable_motion(self):
+        with self._command_lock:
+            self._stopped = False
+
+    def emergency_stop(self):
+        with self._command_lock:
+            self._stopped = True
+            self.stop_all()
+
+    def move_arm_smooth(self, target_preset: str, keep_gripper: bool = False,
+                        duration_s: float = 1.2, *, incremental: bool = False,
+                        gripper_position: float | None = None):
+        """Move to a preset, or return an iterator to advance on control ticks."""
+        motion = self._arm_motion(target_preset, keep_gripper, duration_s, gripper_position)
+        if incremental:
+            return motion
+        for complete in motion:
+            if not complete:
+                time.sleep(1 / config.CONTROL_HZ)
+
+    def _arm_motion(self, target_preset, keep_gripper, duration_s, gripper_position):
         start = self._current_joints()
-        self.send_command(start, 0, 0, 0)
         duration = _finite(duration_s)
         if duration <= 0:
             raise ValueError("duration_s must be positive")
         if target_preset not in PRESETS:
             raise ValueError(f"Unknown preset {target_preset!r}")
-        target = read_joints(json.loads(self.presets_path.read_text())[target_preset])
+        if self.mock_mode and not self.presets_path.is_file():
+            target = start.copy()
+            target["arm_gripper.pos"] = 100.0 if target_preset in ("DROP", "PRE_GRASP") else 0.0
+        else:
+            target = read_joints(json.loads(self.presets_path.read_text())[target_preset])
         if keep_gripper:
+            if gripper_position is not None:
+                start["arm_gripper.pos"] = _finite(gripper_position)
             target["arm_gripper.pos"] = start["arm_gripper.pos"]
         begin = time.monotonic()
-        while True:
-            elapsed = time.monotonic() - begin
-            if elapsed >= duration:
-                self.send_command(target, 0, 0, 0)
+        while not self._stopped:
+            weight = min(1.0, (time.monotonic() - begin) / duration)
+            self.send_command(_mix(start, target, weight), 0, 0, 0)
+            yield weight == 1.0
+            if weight == 1.0:
                 return
-            pose = _mix(start, target, elapsed / duration)
-            if keep_gripper:
-                pose["arm_gripper.pos"] = start["arm_gripper.pos"]
-            self.send_command(pose, 0, 0, 0)
-            next_tick = (math.floor((time.monotonic() - begin) * config.CONTROL_HZ) + 1) / config.CONTROL_HZ
-            time.sleep(max(0, begin + min(duration, next_tick) - time.monotonic()))
+
+    def open_gripper(self, pose):
+        opening = (100.0 if self.mock_mode else
+                   json.loads(self.presets_path.read_text())["DROP"]["arm_gripper.pos"])
+        self.send_command({**pose, "arm_gripper.pos": opening}, 0, 0, 0)
 
     def step_human_teleop(self, blend_alpha: float):
         """Call each control tick. Alpha in [0,1] caps the one-second takeover ramp.
@@ -188,7 +220,10 @@ class RobotBridge:
 
     def stop_all(self):
         """Zero base velocity immediately, retaining the last arm setpoint."""
-        self.send_command(self._hold, 0.0, 0.0, 0.0)
+        with self._command_lock:
+            self._check_open()
+            self._send_action({**self._hold, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0},
+                              self._hold)
 
     def close(self):
         if self._closed:

@@ -1,32 +1,27 @@
 # LeKiwi 90/10 Hybrid Data Engine
 
-The robot does the routine 90% (driving, aligning, carrying, dropping) on its own.
-A human with the leader arm only records the contact-rich 10% (grasping).
+The robot handles driving, alignment, carrying, and dropping. A human uses the
+SO-101 leader to record the grasp.
 
 ## Run the dashboard
 
 ```bash
 uv sync
-cp .env.example .env            # add OPENAI_API_KEY (optional, see below)
-export $(grep -v '^#' .env | xargs)
-uv run python -m movement_automation.server
-# open http://localhost:8000
+uv run movement-automation --mock
+# Open http://127.0.0.1:8000
 ```
 
-Keys: `SPACE` = human demo done, `BACKSPACE` = retry, `ESC` = emergency stop.
+Mock mode simulates the robot and detections, saves episodes under `runs/`, and
+skips Alloy uploads. For hardware, set the device and camera identifiers in
+`src/movement_automation/config.py`, record `arm_presets.json` with
+`python -m movement_automation.record_presets`, and run without `--mock`. The
+`--host` and `--port` flags set the dashboard address.
 
-## Pitch-safe fallbacks
+Set `OPENAI_API_KEY` to enable task compilation through OpenAI. The compiler
+falls back to an offline demo plan if compilation is unavailable. Set
+`DEMO_MODE=1` to use the offline compiler directly.
 
-- No `OPENAI_API_KEY`, no Wi-Fi, or OpenAI errors: Compile returns a built-in demo
-  plan (badge says OFFLINE DEMO PLAN). Force it with `DEMO_MODE=1`.
-- No camera: the video panel shows a simulated camera with overlays.
-  Pick cameras with `BASE_CAM=0 GRIPPER_CAM=1` (OpenCV index or URL, `sim` = simulated).
-- `robot_bridge.execute_step(step, stop_event)` and `logger.upload_episode(meta)` are
-  picked up automatically once they exist. Until then AUTO steps and Alloy uploads are simulated.
-- `SIM_SPEED=2` makes simulated AUTO steps run 2x faster. `ENABLE_YOLO=1` runs YOLOE on live cameras.
-
-## Files
-
-- `compiler.py` – prompt + manifest -> `CompiledTaskPlan` (OpenAI Responses API, gpt-5-mini -> gpt-4.1 -> offline plan)
-- `server.py` – FastAPI: `/api/compile`, `/api/start`, `/api/stop`, `/api/human_done`, `/api/human_retry`, `/video_feed`, `/ws`
-- `static/index.html` – the dashboard
+Press **Space** to save a grasp, **Backspace** to discard and retry it, or **Esc**
+to stop the robot. **Ctrl+C** stops the robot and shuts down the server. The
+dashboard starts continuous runs. Send `{"loop_enabled": false}` to
+`POST /api/start` to execute one episode.
