@@ -54,3 +54,4 @@ class RobotTelemetry(BaseModel):
     arm_state: dict
     active_camera: str
     retry_count: int
+    manipulation: Literal["grasp", "place"] | None = None

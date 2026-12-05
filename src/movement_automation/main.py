@@ -13,6 +13,7 @@ from uuid import uuid4
 import cv2
 
 from . import config, vision
+from .compiler import step_cameras
 from .logger import EpisodeLogger
 from .robot_bridge import RobotBridge
 from .schemas import CompiledTaskPlan, DetectionResult, RobotTelemetry
@@ -20,7 +21,17 @@ from .schemas import CompiledTaskPlan, DetectionResult, RobotTelemetry
 log = logging.getLogger(__name__)
 ZERO = (0.0, 0.0, 0.0)
 CAMERAS = {"base": config.BASE_CAM_KEY, "gripper": config.GRIPPER_CAM_KEY}
-DRIVE_STOPS = {"drive_to_object": config.Y2_PICK_STOP, "drive_to_box": config.Y2_BOX_STOP}
+DRIVE_STOPS = {"drive_to_object": config.PICK_AIM_STOP, "drive_to_box": config.BOX_ARRIVAL_Y}
+WAITING = "WAITING_FOR_TELEOP_START"
+ACTIVE = "TELEOP_ACTIVE"
+TELEOP_BANNERS = {
+    WAITING: "Leader holding PRE-GRASP — hold leader arm and press SPACEBAR to start teleop",
+    ACTIVE: "TELEOP ACTIVE — Grasp object, then press SPACEBAR when done (BACKSPACE to retry)",
+}
+PLACE_BANNERS = {
+    WAITING: "Leader holding DROP — hold leader arm and press SPACEBAR to start placing",
+    ACTIVE: "TELEOP ACTIVE — Place/drop object, then press SPACEBAR when done (BACKSPACE to retry)",
+}
 
 
 class MockTracker:
@@ -30,19 +41,21 @@ class MockTracker:
 
     def set_targets(self, labels):
         self.labels = labels
+        self.reset_tracking()
 
     def reset_tracking(self):
         self.frames = 0
+        self.miss_frames = 0
 
-    def detect(self, frame, target_label):
+    def detect(self, frame, target_label, *, camera_key=config.BASE_CAM_KEY):
         self.frames += 1
         progress = min(1.0, self.frames / config.CONTROL_HZ)
         u = 0.68 - 0.18 * progress
-        y2 = 0.50 + 0.34 * progress
+        y2 = 0.50 + 0.48 * progress
         height, width = frame.shape[:2]
         x, y = int(u * width), int(y2 * height)
         return DetectionResult(label=target_label, u_norm=u, y2_norm=y2,
-                               bbox=[x - 40, y - 80, x + 40, y], conf=1.0)
+                               bbox=[x - 44, y - 80, x + 44, y], conf=1.0)
 
 
 class InferenceWorker:
@@ -60,13 +73,14 @@ class InferenceWorker:
         self.pending = self.executor.submit(self.tracker.set_targets, labels)
         return self.pending
 
-    def submit(self, frame, label, captured_at, reset):
-        self.pending = self.executor.submit(self.detect, frame.copy(), label, captured_at, reset)
+    def reset_tracking(self):
+        self.tracker.reset_tracking()
 
-    def detect(self, frame, label, captured_at, reset):
-        if reset:
-            self.tracker.reset_tracking()
-        detection = self.tracker.detect(frame, label)
+    def submit(self, frame, label, captured_at, camera_key):
+        self.pending = self.executor.submit(self.detect, frame.copy(), label, captured_at, camera_key)
+
+    def detect(self, frame, label, captured_at, camera_key):
+        detection = self.tracker.detect(frame, label, camera_key=camera_key)
         return captured_at, detection, self.tracker.miss_frames
 
     def take_result(self):
@@ -95,7 +109,7 @@ class Controller:
         self.jpeg = b""
         self.last_tick = None
         self.human_event = None
-        self.accept_human = False
+        self.teleop_state = None
         self.reset_stats()
 
     def reset_stats(self):
@@ -138,7 +152,8 @@ class Controller:
     def stop(self, reason="EMERGENCY STOP"):
         with self.lock:
             self.stopped.set()
-            self.running = self.accept_human = False
+            self.running = False
+            self.teleop_state = None
             self.human_event = self.last_tick = None
             self.status = reason
             if self.robot is not None:
@@ -146,7 +161,8 @@ class Controller:
 
     def signal_human(self, event):
         with self.lock:
-            if not self.accept_human or self.human_event is not None:
+            allowed = {WAITING: ("start",), ACTIVE: ("done", "retry")}.get(self.teleop_state, ())
+            if event not in allowed or self.human_event is not None:
                 return False
             self.human_event = event
             return True
@@ -162,6 +178,7 @@ class Controller:
                 "manifest": self.manifest, "dry_run": self.mock, "hardware": not self.mock,
                 "running": self.running, "loop_enabled": self.loop_enabled,
                 "mode": tick.get("phase", "IDLE"), "status_text": self.status,
+                "teleop_state": self.teleop_state,
                 "active_camera": tick.get("active_camera", config.BASE_CAM_KEY),
                 "human_seconds": round(human, 1), "total_seconds": round(total, 1),
                 "auto_seconds": round(max(0.0, total - human), 1),
@@ -192,7 +209,6 @@ class Controller:
             self.stop(f"Stopped on error: {exc}")
 
     def control_loop(self, robot, inference, logger):
-        period = 1 / config.CONTROL_HZ
         deadline = time.monotonic()
         episode = None
         while not self.shutdown.is_set():
@@ -201,10 +217,14 @@ class Controller:
                 begin_episode = running and episode is None and inference.idle()
                 if begin_episode:
                     self.recording = True
+                    self.last_tick = self.teleop_state = self.human_event = None
+                    self.status = "Starting episode"
                     plan = self.plan
             try:
                 if running:
                     if begin_episode:
+                        _, frames = robot.get_observation()
+                        self.publish_frame(frames[config.BASE_CAM_KEY], None, config.PICK_AIM_STOP, "Starting episode")
                         episode = Episode(plan, robot, inference, logger)
                     complete = episode is not None and episode.tick(self)
                     if complete:
@@ -237,13 +257,14 @@ class Controller:
                 with self.lock:
                     self.recording = False
             now = time.monotonic()
-            deadline += period
+            hz = config.ARM_INTERP_HZ if episode is not None and episode.motion is not None else config.CONTROL_HZ
+            deadline += 1 / hz
             if deadline < now:
                 deadline = now
             self.shutdown.wait(max(0.0, deadline - now))
 
-    def publish_frame(self, frame, detection, threshold, status):
-        annotated = vision.draw_overlay(frame, detection, config.U_GOAL, threshold, status)
+    def publish_frame(self, frame, detection, threshold, status, *, pickup=False, aim_y=None):
+        annotated = vision.draw_overlay(frame, detection, config.U_GOAL, threshold, status, pickup=pickup, aim_y=aim_y)
         ok, jpg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 75])
         if ok:
             self.jpeg = jpg.tobytes()
@@ -252,11 +273,15 @@ class Controller:
 class Episode:
     def __init__(self, plan, robot, inference, logger):
         self.plan, self.robot, self.inference, self.logger = plan, robot, inference, logger
+        self.cameras = [CAMERAS[source] for source in step_cameras(plan.steps)]
+        self.last_drive = None
         self.id = uuid4().hex
         self.index = 0
         self.retries = 0
         self.entered = False
+        self.motion = None
         self.locked_gripper = None
+        vision.reset_ibvs()
         self.last_tick = time.monotonic()
         self.target_setup = self.inference.set_targets(list(dict.fromkeys(
             s.target_label.strip() for s in plan.steps if s.target_label and s.target_label.strip()
@@ -286,8 +311,9 @@ class Episode:
         self.last_tick = now
         step = self.plan.steps[self.index]
         arm, frames = self.robot.get_observation()
-        captured_at = time.monotonic()
-        human = step.primitive == "human_teleop_record"
+        captured_at = self.robot.base_frame_time
+        mobile_drop = step.primitive == "drop_and_backup"
+        human = mobile_drop or step.primitive == "human_teleop_record"
         if not self.entered:
             self.entered = True
             self.started = now
@@ -296,61 +322,119 @@ class Episode:
             self.held_arm = arm.copy()
             if self.locked_gripper is not None:
                 self.held_arm["arm_gripper.pos"] = self.locked_gripper
-            if step.primitive in DRIVE_STOPS:
-                self.reset_tracking = True
-                self.drive_result = None
-                self.drive_velocity = ZERO
-                vision.reset_ibvs()
+            # Step completion consumes its final inference before advancing.
+            self.inference.reset_tracking()
+            self.creep = self.drive_result = self.last_submitted_frame = None
+            self.last_box_y_max = None
+            self.drive_velocity = ZERO
+            vision.reset_ibvs()
+            if human:
+                self.placing = mobile_drop or step.preset == "DROP" or self.last_drive == "drive_to_box" or self.locked_gripper is not None
+                if self.placing and self.locked_gripper is None:
+                    self.locked_gripper = arm["arm_gripper.pos"]
+                previous = self.plan.steps[self.index - 1] if self.index else None
+                if not self.placing and previous and previous.primitive == "move_arm_preset" and previous.preset == "PRE_GRASP":
+                    self.stage = "sync_leader"
+                else:
+                    self.stage = "prepare_arm"
+                self.last_drive = None
 
-        camera = config.GRIPPER_CAM_KEY if human else CAMERAS[step.camera_source]
+        camera = self.cameras[self.index]
         detection = None
+        tracked_y = None
         threshold = DRIVE_STOPS.get(step.primitive, config.Y2_PICK_STOP)
         frame = frames[camera]
         done = False
         phase = "AUTO"
         status = step.primitive.replace("_", " ")
-        progress = min(0.99, (now - self.started) / 1.2)
+        progress = min(0.99, (now - self.started) / config.FOLLOWER_MOVE_DURATION)
 
         event = None
+        human_elapsed = 0.0
         if step.primitive == "move_arm_preset":
             done = self.move(step.preset, keep_gripper=step.preset == "CARRY")
             if done and step.preset != "CARRY":
                 self.locked_gripper = None
         elif step.primitive in DRIVE_STOPS:
             detection, done = self.drive(frame, step.target_label.strip(), threshold, captured_at)
-            progress = min(0.99, detection.y2_norm / threshold) if detection else 0.0
+            if done:
+                self.last_drive = step.primitive
+            if detection is None:
+                progress = 0.0
+            else:
+                tracked_y = (vision.pickup_aim_y(detection, frame.shape[0])
+                             if step.primitive == "drive_to_object" else vision.box_aim_y(detection, frame.shape[0]))
+                progress = min(0.99, tracked_y / threshold)
             if self.drive_result is None:
                 status = "Waiting for fresh detection"
+            if done and step.primitive == "drive_to_box":
+                camera = config.GRIPPER_CAM_KEY
+                frame, detection = frames[camera], None
+                status = "Drop zone reached"
         elif human:
+            preset = "DROP" if self.placing else "PRE_GRASP"
             with controller.lock:
                 event = controller.human_event
                 controller.human_event = None
                 if event is not None:
-                    controller.accept_human = False
+                    controller.teleop_state = None
+            if self.stage == ACTIVE:
+                active_until = time.monotonic()
+                human_elapsed = active_until - self.teleop_since
+                self.teleop_since = active_until
             if event == "retry":
                 self.logger.discard_current_human_slice()
-                self.robot.open_gripper(arm)
+                if not self.placing:
+                    self.robot.open_gripper(arm)
+                    self.locked_gripper = None
                 self.retries += 1
-                self.stage = "retry"
-                self.locked_gripper = None
-            if self.stage == "retry":
-                status = "Resetting to PRE_GRASP"
-                if self.move("PRE_GRASP"):
-                    self.stage = None
-            else:
-                phase = "HUMAN_RECORD"
-                status = "Space to save, Backspace to retry"
-                if event == "done":
-                    self.locked_gripper = arm["arm_gripper.pos"]
-                    self.robot.send_command(arm, *ZERO)
+                self.stage = "prepare_arm"
+            if self.stage == "prepare_arm":
+                status = f"Moving follower to {preset}"
+                if self.move(preset, keep_gripper=self.placing):
+                    self.stage = "sync_leader"
+            elif self.stage == "sync_leader":
+                self.held_arm = {key: self.robot.last_command[key] for key in arm}
+                self.robot.sync_leader_to_preset(preset, gripper_position=arm["arm_gripper.pos"] if self.placing else None)
+                self.stage = WAITING
+            elif self.stage == "travel":
+                status = "Moving follower to TRAVEL"
+                if self.move("TRAVEL"):
+                    self.held_arm = {key: self.robot.last_command[key] for key in arm}
+                    self.robot.send_command(self.held_arm, -0.12, 0, 0)
+                    self.stage = "backup"
+                    self.stage_since = time.monotonic()
+            elif self.stage == "backup":
+                status = "Backing away from drop zone"
+                if now - self.stage_since >= 1.5:
+                    self.robot.stop_all()
                     done = True
                 else:
+                    self.robot.send_command(self.held_arm, -0.12, 0, 0)
+            if self.stage == WAITING:
+                if event == "start":
+                    self.robot.release_leader_torque()
+                    self.teleop_since = time.monotonic()
+                    self.stage = ACTIVE
+                else:
+                    self.robot.send_command(self.held_arm, *ZERO)
+            if self.stage == ACTIVE:
+                if event == "done":
+                    if self.placing:
+                        self.locked_gripper = None
+                        self.robot.send_command(arm, *ZERO)
+                    else:
+                        self.locked_gripper = self.robot.close_gripper(arm)
+                    done = not mobile_drop
+                    self.stage = "travel" if mobile_drop else None
+                    status = "Human recording saved"
+                    camera = config.GRIPPER_CAM_KEY if self.placing else config.BASE_CAM_KEY
+                    frame = frames[camera]
+                else:
+                    phase = "HUMAN_RECORD"
                     self.robot.step_human_teleop(blend_alpha=1.0)
-        else:
-            done = self.drop(now)
-            if done:
-                self.locked_gripper = None
-            progress = min(0.99, (now - self.started) / 4.7)
+            banners = PLACE_BANNERS if self.placing else TELEOP_BANNERS
+            status = banners.get(self.stage, status)
 
         if controller.stopped.is_set():
             return False
@@ -361,13 +445,15 @@ class Episode:
             base_cmd={key: command[key] for key in ("x.vel", "y.vel", "theta.vel")},
             arm_cmd={key: command[key] for key in arm}, arm_state=arm,
             active_camera=camera, retry_count=self.retries,
+            manipulation=("place" if self.placing else "grasp") if human else None,
         )
         self.logger.log_tick(tick, detection, frames[config.BASE_CAM_KEY], frames[config.GRIPPER_CAM_KEY])
-        controller.publish_frame(frame, detection, threshold, f"{phase} | {step.step_id} {status}")
+        controller.publish_frame(frame, detection, threshold, f"{phase} | {step.step_id} {status}",
+                                 aim_y=tracked_y)
         with controller.lock:
             if controller.stopped.is_set():
                 return False
-            controller.accept_human = phase == "HUMAN_RECORD" and not done
+            controller.teleop_state = self.stage if human and self.stage in TELEOP_BANNERS else None
             controller.status = status
             controller.last_tick = {
                 **tick.model_dump(), "step_progress": 1.0 if done else progress,
@@ -376,8 +462,7 @@ class Episode:
             }
             controller.retries += int(event == "retry")
             controller.total_seconds += elapsed
-            if phase == "HUMAN_RECORD":
-                controller.human_seconds += elapsed
+            controller.human_seconds += human_elapsed
 
         if not done:
             return False
@@ -392,43 +477,51 @@ class Episode:
         return True
 
     def drive(self, frame, label, threshold, captured_at):
+        if self.creep is not None:
+            if self.creep.done() and not self.creep.cancelled():
+                self.creep.result()  # Propagate a failed stop to the control loop.
+                return self.drive_result[1], True
+            return self.drive_result[1], False
         result = self.inference.take_result()
         now = time.monotonic()
         done = False
         if self.drive_result and now - self.drive_result[0] > config.MAX_DETECTION_AGE_S:
             self.drive_result = None
+            self.last_box_y_max = None
             self.drive_velocity = ZERO
             vision.reset_ibvs()
         if result and now - result[0] <= config.MAX_DETECTION_AGE_S:
             self.drive_result = result
             _, detection, misses = result
-            vx, vy, omega, done = vision.compute_ibvs_cmd(detection, misses, config.U_GOAL, threshold)
+            pickup = self.plan.steps[self.index].primitive == "drive_to_object"
+            if pickup and detection is not None and vision.needs_pickup_creep(detection, frame.shape[0]):
+                self.creep = self.robot.start_pickup_creep(self.held_arm)
+                return detection, False
+            if not pickup:
+                if detection is None:
+                    creep = (misses == 1 and self.last_box_y_max is not None
+                             and self.last_box_y_max >= config.BOX_LOST_Y_MAX)
+                    self.last_box_y_max = None
+                else:
+                    self.last_box_y_max = detection.bbox[3] / frame.shape[0]
+                    creep = vision.needs_box_creep(detection, frame.shape[0], config.U_GOAL)
+                if creep:
+                    self.creep = self.robot.start_approach_creep(
+                        self.held_arm, config.BOX_CREEP_VX, config.BOX_CREEP_DURATION,
+                    )
+                    return detection, False
+            vx, vy, omega, done = vision.compute_ibvs_cmd(
+                detection, misses, config.U_GOAL, threshold,
+                pickup_frame_shape=frame.shape[:2] if pickup else None,
+                box_frame_shape=None if pickup else frame.shape[:2],
+            )
             self.drive_velocity = ZERO if done else (vx, vy, omega)
         self.robot.send_command(self.held_arm, *self.drive_velocity)
-        if not done and self.inference.pending is None:
-            self.inference.submit(frame, label, captured_at, self.reset_tracking)
-            self.reset_tracking = False
+        if (not done and self.inference.pending is None and captured_at != self.last_submitted_frame
+                and now - captured_at <= config.MAX_DETECTION_AGE_S):
+            self.inference.submit(frame, label, captured_at, self.cameras[self.index])
+            self.last_submitted_frame = captured_at
         return (self.drive_result[1] if self.drive_result else None), done
-
-    def drop(self, now):
-        if self.stage is None:
-            if self.move("DROP"):
-                self.held_arm = {key: self.robot.last_command[key] for key in self.held_arm}
-                self.stage = "settle"
-                self.stage_since = time.monotonic()
-        elif self.stage == "settle" and now - self.stage_since >= 0.8:
-            self.robot.send_command(self.held_arm, -0.12, 0, 0)
-            self.stage = "backup"
-            self.stage_since = time.monotonic()
-        elif self.stage == "backup":
-            if now - self.stage_since < 1.5:
-                self.robot.send_command(self.held_arm, -0.12, 0, 0)
-            else:
-                self.robot.stop_all()
-                self.stage = "travel"
-        elif self.stage == "travel":
-            return self.move("TRAVEL")
-        return False
 
 
 def main():

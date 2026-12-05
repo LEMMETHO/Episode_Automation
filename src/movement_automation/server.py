@@ -106,6 +106,10 @@ def create_app(controller):
         controller.stop()
         return {"ok": True}
 
+    @app.post("/api/human_start")
+    async def human_start():
+        return {"ok": controller.signal_human("start"), "mode": controller.snapshot()["mode"]}
+
     @app.post("/api/human_done")
     async def human_done():
         return {"ok": controller.signal_human("done"), "mode": controller.snapshot()["mode"]}

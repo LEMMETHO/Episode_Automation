@@ -17,7 +17,7 @@ _log = logging.getLogger(__name__)
 _CHANNEL_FIELDS = {
     "/robot/state": ("timestamp", "arm_state", "active_camera"),
     "/robot/action": ("timestamp", "base_cmd", "arm_cmd"),
-    "/pipeline/phase": ("timestamp", "phase", "step_id", "primitive", "retry_count"),
+    "/pipeline/phase": ("timestamp", "phase", "step_id", "primitive", "retry_count", "manipulation"),
 }
 
 
@@ -135,7 +135,8 @@ class EpisodeLogger:
                 self._last_grasp_msg = self._last_phase_msg
                 if new_slice:
                     self._slice_number += 1
-                    self._slice_dir = self._run / "human_slice" / f"grasp_{self._slice_number:04d}"
+                    kind = telemetry.manipulation or "grasp"
+                    self._slice_dir = self._run / "human_slice" / f"{kind}_{self._slice_number:04d}"
                     self._slice_dir.mkdir()
                     self._next_frame_us = {}
                 tick["frames"] = self._save_frames(telemetry.timestamp, base_frame, gripper_frame)

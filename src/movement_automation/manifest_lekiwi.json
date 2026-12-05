@@ -6,9 +6,8 @@
   "autonomous_primitives": [
     "drive_to_object",
     "move_arm_preset",
-    "drive_to_box",
-    "drop_and_backup"
+    "drive_to_box"
   ],
-  "human_skills": ["human_teleop_record"],
+  "human_skills": ["human_teleop_record", "drop_and_backup"],
   "dry_run_only": false
 }

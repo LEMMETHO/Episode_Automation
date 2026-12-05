@@ -15,4 +15,5 @@ wheels/
 !.env.example
 .DS_Store
 
-mobileclip_blt.ts
+mobileclip_blt.tsruns/
+runs/

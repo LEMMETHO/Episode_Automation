@@ -84,10 +84,6 @@
     background: var(--amber); color: #1a1000; text-align: center; font-weight: 900; font-size: 26px; line-height: 1.25;
     animation: pulse 1s ease-in-out infinite;
   }
-  #humanBanner small { display: block; font-size: 20px; font-weight: 800; margin-top: 4px; }
-  #humanBanner kbd {
-    background: #1a1000; color: var(--amber); padding: 2px 10px; border-radius: 6px; font-family: inherit;
-  }
   .video-wrap.human #humanBanner { display: block; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .72; } }
   @keyframes borderPulse { 0%,100% { box-shadow: 0 0 0 0 #ffb02000; } 50% { box-shadow: 0 0 30px 6px #ffb020aa; } }
@@ -180,10 +176,7 @@
     <div id="videoWrap" class="video-wrap">
       <img id="video" src="/video_feed" alt="live camera feed">
       <div id="camTag">BASE CAM</div>
-      <div id="humanBanner">
-        HUMAN NEEDED — GRAB LEADER ARM
-        <small><kbd>SPACE</kbd> Done &nbsp;|&nbsp; <kbd>BACKSPACE</kbd> Retry</small>
-      </div>
+      <div id="humanBanner" role="status"></div>
     </div>
     <div id="statusLine">Connecting…</div>
   </section>
@@ -224,7 +217,7 @@
 </main>
 
 <footer>
-  <span><kbd>SPACE</kbd> human done</span>
+  <span><kbd>SPACE</kbd> start / finish grasp or placement</span>
   <span><kbd>BACKSPACE</kbd> retry human demo</span>
   <span><kbd>ESC</kbd> emergency stop</span>
   <span><kbd>ENTER</kbd> in prompt = compile</span>
@@ -235,7 +228,6 @@
 const $ = (id) => document.getElementById(id);
 let state = null;
 let planKey = "";
-let lastMode = "IDLE";
 let beepTimer = null;
 
 // ---------------- helpers ----------------
@@ -299,11 +291,9 @@ async function estop() {
   try { await post("/api/stop"); toast("EMERGENCY STOP"); }
   catch (e) { toast("STOP FAILED: " + e.message, 6000); }
 }
-async function humanDone() {
-  try { const r = await post("/api/human_done"); if (r.ok) toast("Human demo saved ✓"); } catch (e) {}
-}
-async function humanRetry() {
-  try { const r = await post("/api/human_retry"); if (r.ok) toast("Retry: attempt discarded"); } catch (e) {}
+async function humanAction(action) {
+  try { await post("/api/human_" + action); }
+  catch (e) { toast("Teleop control failed: " + e.message); }
 }
 $("btnCompile").onclick = compile;
 $("btnStart").onclick = start;
@@ -316,8 +306,14 @@ document.addEventListener("keydown", (e) => {
   const typing = el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
   if (e.key === "Escape") { e.preventDefault(); if (typing) el.blur(); estop(); return; }
   if (typing || e.repeat) return;
-  if (e.code === "Space" || e.key === " ") { e.preventDefault(); humanDone(); }
-  else if (e.key === "Backspace") { e.preventDefault(); humanRetry(); }
+  if (e.code === "Space" || e.key === " ") {
+    e.preventDefault();
+    if (state?.teleop_state === "WAITING_FOR_TELEOP_START") humanAction("start");
+    else if (state?.teleop_state === "TELEOP_ACTIVE") humanAction("done");
+  } else if (e.key === "Backspace") {
+    e.preventDefault();
+    if (state?.teleop_state === "TELEOP_ACTIVE") humanAction("retry");
+  }
 });
 // Clicking anywhere outside the prompt gives keys back to the dashboard.
 document.addEventListener("pointerdown", (e) => {
@@ -377,21 +373,19 @@ function render(s) {
   });
 
   // Mode, camera, banner
-  const human = s.mode === "HUMAN_RECORD";
-  $("videoWrap").classList.toggle("human", human);
+  $("videoWrap").classList.toggle("human", Boolean(s.teleop_state));
+  $("humanBanner").textContent = s.teleop_state ? s.status_text : "";
   $("modePill").textContent = s.mode === "HUMAN_RECORD" ? "HUMAN RECORD" : s.mode;
   $("modePill").className = "modepill " + s.mode;
   $("camTag").textContent = (s.active_camera || "base").toUpperCase() + " CAM";
   const flags = [s.dry_run ? "DRY-RUN" : null, s.hardware ? "HARDWARE" : "SIMULATED"].filter(Boolean).join(" · ");
   $("statusLine").innerHTML = `<b>${esc(s.status_text)}</b> &nbsp;·&nbsp; ${flags}`;
 
-  if (human && lastMode !== "HUMAN_RECORD") {
+  if (s.teleop_state === "WAITING_FOR_TELEOP_START" && !beepTimer) {
     alertBeeps();
-    clearInterval(beepTimer);
     beepTimer = setInterval(() => beep(880, .12), 4000);
   }
-  if (!human && beepTimer) { clearInterval(beepTimer); beepTimer = null; }
-  lastMode = s.mode;
+  if (s.teleop_state !== "WAITING_FOR_TELEOP_START" && beepTimer) { clearInterval(beepTimer); beepTimer = null; }
 
   // Buttons
   $("btnStart").disabled = s.running || !s.plan;

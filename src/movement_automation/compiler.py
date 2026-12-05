@@ -47,21 +47,20 @@ Primitive meanings:
   CARRY (holding an object while driving), DROP (over a container).
 - drive_to_object: visually servo the base until the target object is in reach.
 - drive_to_box: visually servo the base to a container/drop location.
-- drop_and_backup: open the gripper over the container and back the base away.
+- drop_and_backup: record a human placing the object from DROP, then tuck and back away.
 - human_teleop_record: the operator takes over with the leader arm while we record.
 
 Rules:
-1. AUTO for everything routine: driving, alignment, arm presets, carrying, and
-   simple drops into a container.
-2. HUMAN_RECORD (primitive human_teleop_record) ONLY for contact-rich grasping,
-   e.g. picking up, opening, inserting, twisting. Also for placement ONLY if the
-   user explicitly asks for careful/fragile/precise placement. Nothing else.
+1. AUTO for driving, alignment, arm presets and carrying.
+2. Use HUMAN_RECORD for grasping and for every placement. Follow drive_to_box
+   immediately with drop_and_backup. It includes both the manual release and
+   autonomous retreat. For stationary placement use human_teleop_record with preset DROP.
 3. target_label must be a short, clean visual noun phrase an open-vocabulary
    detector can find, 1-3 words, no articles: "water bottle", "cardboard box",
    "red cup". Never a sentence.
-4. camera_source: use "base" for drive_to_object. Use "gripper" for drive_to_box
-   (the held object blocks the base camera), for every HUMAN_RECORD step, and for
-   any step on a robot whose manifest has no base camera.
+4. Use the base camera for drive_to_object and drive_to_box. Switch back to base
+   immediately after grasping, including the CARRY preset. Use the gripper camera
+   for HUMAN_RECORD and drop_and_backup. A stationary robot uses its gripper camera.
 5. For HUMAN_RECORD steps set skill_name to a snake_case dataset name like
    "grasp_water_bottle". For AUTO steps skill_name can be null.
 6. Before any driving step make sure the arm is in TRAVEL or CARRY. Before a
@@ -125,8 +124,8 @@ def _guess_targets(prompt: str) -> tuple[str, str]:
 
 def demo_plan(manifest: dict | None = None, user_prompt: str = "") -> CompiledTaskPlan:
     """Hardcoded, always-valid plan. Adapts nouns to the prompt when it can."""
-    manifest = manifest or {"autonomous_primitives": ["drive_to_object", "move_arm_preset", "drive_to_box", "drop_and_backup"],
-                            "human_skills": ["human_teleop_record"], "cameras": ["base_rgb", "gripper_rgb"]}
+    manifest = manifest or {"autonomous_primitives": ["drive_to_object", "move_arm_preset", "drive_to_box"],
+                            "human_skills": ["human_teleop_record", "drop_and_backup"], "cameras": ["base_rgb", "gripper_rgb"]}
     obj, box = _guess_targets(user_prompt) if user_prompt else ("water bottle", "cardboard box")
     fragile = any(w in user_prompt.lower() for w in _FRAGILE_WORDS)
     obj_slug = obj.replace(" ", "_")
@@ -144,24 +143,13 @@ def demo_plan(manifest: dict | None = None, user_prompt: str = "") -> CompiledTa
             S(step_id=0, mode="HUMAN_RECORD", primitive="human_teleop_record", target_label=obj,
               camera_source="gripper", skill_name=f"grasp_{obj_slug}",
               reason="Contact-rich grasp: this is the data we want."),
-            S(step_id=0, mode="AUTO", primitive="move_arm_preset", preset="CARRY", camera_source="gripper",
+            S(step_id=0, mode="AUTO", primitive="move_arm_preset", preset="CARRY", camera_source="base",
               reason="Lift into a stable carry pose."),
-            S(step_id=0, mode="AUTO", primitive="drive_to_box", target_label=box, camera_source="gripper",
-              reason="Gripper cam sees past the held object."),
+            S(step_id=0, mode="AUTO", primitive="drive_to_box", target_label=box, camera_source="base",
+              reason="Navigate to the container with the forward camera."),
+            S(step_id=0, mode="HUMAN_RECORD", primitive="drop_and_backup", target_label=box, preset="DROP",
+              camera_source="gripper", skill_name=f"place_{obj_slug}", reason="Record the operator placing the object."),
         ]
-        if fragile:
-            steps += [
-                S(step_id=0, mode="HUMAN_RECORD", primitive="human_teleop_record", target_label=box,
-                  camera_source="gripper", skill_name=f"place_{obj_slug}_fragile",
-                  reason="User asked for careful placement."),
-                S(step_id=0, mode="AUTO", primitive="move_arm_preset", preset="TRAVEL", camera_source="base",
-                  reason="Tuck arm and reset for the next episode."),
-            ]
-        else:
-            steps += [
-                S(step_id=0, mode="AUTO", primitive="drop_and_backup", target_label=box, preset="DROP",
-                  camera_source="gripper", reason="A simple drop needs no human."),
-            ]
         summary = f"Fetch the {obj} and {'carefully place' if fragile else 'drop'} it in the {box}."
         auto_pct = 85 if fragile else 90
     else:
@@ -174,13 +162,9 @@ def demo_plan(manifest: dict | None = None, user_prompt: str = "") -> CompiledTa
             S(step_id=0, mode="AUTO", primitive="move_arm_preset", preset="CARRY", camera_source="gripper",
               reason="Lift into a stable carry pose."),
         ]
-        if fragile:
-            steps.append(S(step_id=0, mode="HUMAN_RECORD", primitive="human_teleop_record", target_label=box,
-                           camera_source="gripper", skill_name=f"place_{obj_slug}_fragile",
-                           reason="User asked for careful placement."))
-        else:
-            steps.append(S(step_id=0, mode="AUTO", primitive="move_arm_preset", preset="DROP", camera_source="gripper",
-                           reason="A simple drop needs no human."))
+        steps.append(S(step_id=0, mode="HUMAN_RECORD", primitive="human_teleop_record", target_label=box,
+                       preset="DROP", camera_source="gripper", skill_name=f"place_{obj_slug}",
+                       reason="Record the operator placing the object."))
         steps.append(S(step_id=0, mode="AUTO", primitive="move_arm_preset", preset="TRAVEL", camera_source="gripper",
                        reason="Reset arm for the next episode."))
         summary = f"Stationary dry-run: grasp the {obj} and {'place' if fragile else 'drop'} it."
@@ -193,6 +177,23 @@ def demo_plan(manifest: dict | None = None, user_prompt: str = "") -> CompiledTa
 # Post-processing: enforce the rules even if the model drifts
 # ---------------------------------------------------------------------------
 
+def step_cameras(steps: list[SkillNode]) -> list[str]:
+    """Resolve navigation and manipulation cameras, including plans saved before this rule."""
+    cameras = []
+    preparing_for_box = False
+    for step in reversed(steps):
+        if step.primitive != "move_arm_preset":
+            preparing_for_box = step.primitive == "drive_to_box"
+        if preparing_for_box or step.primitive == "drive_to_object":
+            camera = "base"
+        elif step.primitive in ("human_teleop_record", "drop_and_backup"):
+            camera = "gripper"
+        else:
+            camera = step.camera_source
+        cameras.append(camera)
+    return cameras[::-1]
+
+
 def _sanitize(plan: CompiledTaskPlan, manifest: dict) -> CompiledTaskPlan:
     allowed = _allowed_primitives(manifest)
     base_cam = _has_base_camera(manifest)
@@ -203,9 +204,19 @@ def _sanitize(plan: CompiledTaskPlan, manifest: dict) -> CompiledTaskPlan:
         if s.primitive not in allowed:
             log.warning("Dropping step with primitive %r not in manifest", s.primitive)
             continue
+        if not base_cam and s.primitive in ("drive_to_object", "drive_to_box"):
+            continue
         s = s.model_copy()
+        if not base_cam and s.primitive == "move_arm_preset" and s.preset == "DROP" and "human_teleop_record" in allowed:
+            s.primitive = "human_teleop_record"
+            s.skill_name = "place"
+            s.reason = "Record the operator placing the object."
         # Mode must agree with the primitive.
-        s.mode = "HUMAN_RECORD" if s.primitive in human_prims else "AUTO"
+        if s.primitive == "drop_and_backup":
+            s.preset = "DROP"
+            s.skill_name = s.skill_name or "place"
+            s.reason = "Record placement, then tuck the arm and back away."
+        s.mode = "HUMAN_RECORD" if s.primitive in human_prims or s.primitive == "drop_and_backup" else "AUTO"
         if s.mode == "HUMAN_RECORD" or not base_cam:
             s.camera_source = "gripper"
         if s.target_label:
@@ -217,8 +228,36 @@ def _sanitize(plan: CompiledTaskPlan, manifest: dict) -> CompiledTaskPlan:
         s.reason = (s.reason or "").strip().splitlines()[0][:120] if s.reason else ("Human demo" if s.mode == "HUMAN_RECORD" else "Routine")
         steps.append(s)
 
-    for i, s in enumerate(steps, start=1):
+    if "drop_and_backup" in allowed:
+        # Older plans may put a DROP preset, a separate human placement or a
+        # TRAVEL step after the drive. The composite step now owns all three.
+        normalized = []
+        i = 0
+        while i < len(steps):
+            step = steps[i]
+            normalized.append(step)
+            i += 1
+            if step.primitive != "drive_to_box":
+                continue
+            drop = SkillNode(step_id=0, mode="HUMAN_RECORD", primitive="drop_and_backup", preset="DROP",
+                             camera_source="gripper", target_label=step.target_label, skill_name="place",
+                             reason="Record placement, then tuck the arm and back away.")
+            if i < len(steps) and steps[i].primitive == "move_arm_preset" and steps[i].preset == "DROP":
+                i += 1
+            if i < len(steps) and steps[i].primitive == "human_teleop_record":
+                drop.skill_name = steps[i].skill_name or "place"
+                i += 1
+            if i < len(steps) and steps[i].primitive == "drop_and_backup":
+                drop = steps[i]
+                i += 1
+            if i < len(steps) and steps[i].primitive == "move_arm_preset" and steps[i].preset == "TRAVEL":
+                i += 1
+            normalized.append(drop)
+        steps = normalized
+
+    for i, (s, camera) in enumerate(zip(steps, step_cameras(steps)), start=1):
         s.step_id = i
+        s.camera_source = camera
 
     if not steps:
         raise ValueError("Plan has no valid steps for this manifest")
