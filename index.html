@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeKiwi 90/10 Data Engine</title>
+<style>
+  :root {
+    --bg: #07090d;
+    --panel: #10141b;
+    --panel2: #161c25;
+    --line: #263040;
+    --text: #f2f5f9;
+    --muted: #93a0b4;
+    --blue: #3b9eff;
+    --blue-bg: #0d2440;
+    --amber: #ffb020;
+    --amber-bg: #3a2600;
+    --green: #2ee07a;
+    --red: #ff3b3b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  /* ---------- top bar ---------- */
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 12px 18px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .brand { font-weight: 800; font-size: 20px; white-space: nowrap; letter-spacing: .3px; }
+  .brand span { color: var(--amber); }
+  #prompt {
+    flex: 1; min-width: 200px; font-size: 18px; padding: 12px 14px;
+    background: #0b0f15; color: var(--text); border: 2px solid var(--line); border-radius: 10px; outline: none;
+  }
+  #prompt:focus { border-color: var(--blue); }
+  select {
+    font-size: 16px; padding: 12px; background: #0b0f15; color: var(--text);
+    border: 2px solid var(--line); border-radius: 10px;
+  }
+  button {
+    font-size: 16px; font-weight: 800; padding: 12px 18px; border-radius: 10px; border: 0;
+    cursor: pointer; white-space: nowrap; letter-spacing: .4px;
+  }
+  button:disabled { opacity: .45; cursor: default; }
+  #btnCompile { background: var(--blue); color: #fff; }
+  #btnStart { background: var(--green); color: #04220f; }
+  #btnStop {
+    background: var(--red); color: #fff; font-size: 18px; padding: 12px 22px;
+    box-shadow: 0 0 0 3px #ff3b3b55;
+  }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--red); flex: none; }
+  .dot.ok { background: var(--green); }
+
+  /* ---------- main grid ---------- */
+  main {
+    flex: 1; display: grid; grid-template-columns: 50% 25% 25%; min-height: 0;
+  }
+  section { padding: 14px; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+  section + section { border-left: 1px solid var(--line); }
+  h2 {
+    margin: 0; font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 1.5px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+
+  /* ---------- video ---------- */
+  .video-wrap {
+    position: relative; flex: 1; min-height: 0; background: #000; border-radius: 14px; overflow: hidden;
+    border: 3px solid var(--line); display: flex; align-items: center; justify-content: center;
+  }
+  .video-wrap.human { border-color: var(--amber); animation: borderPulse 1s ease-in-out infinite; }
+  #video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #camTag {
+    position: absolute; top: 12px; right: 12px; padding: 6px 12px; border-radius: 8px;
+    background: #000c; font-weight: 800; font-size: 16px; color: #7fe3ff;
+  }
+  #humanBanner {
+    display: none; position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 16px;
+    background: var(--amber); color: #1a1000; text-align: center; font-weight: 900; font-size: 26px; line-height: 1.25;
+    animation: pulse 1s ease-in-out infinite;
+  }
+  #humanBanner small { display: block; font-size: 20px; font-weight: 800; margin-top: 4px; }
+  #humanBanner kbd {
+    background: #1a1000; color: var(--amber); padding: 2px 10px; border-radius: 6px; font-family: inherit;
+  }
+  .video-wrap.human #humanBanner { display: block; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .72; } }
+  @keyframes borderPulse { 0%,100% { box-shadow: 0 0 0 0 #ffb02000; } 50% { box-shadow: 0 0 30px 6px #ffb020aa; } }
+  #statusLine { font-size: 18px; color: var(--muted); min-height: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #statusLine b { color: var(--text); }
+
+  /* ---------- skill graph ---------- */
+  #summary { font-size: 16px; color: var(--text); line-height: 1.35; }
+  #summary .src { font-size: 12px; font-weight: 800; padding: 3px 8px; border-radius: 6px; margin-left: 6px; background: #223; color: var(--muted); vertical-align: middle; }
+  #summary .src.llm { background: #12351f; color: var(--green); }
+  #summary .src.offline { background: var(--amber-bg); color: var(--amber); }
+  #graph { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 0; padding-right: 4px; }
+  .card {
+    position: relative; border-radius: 12px; padding: 10px 12px 10px 14px; border-left: 8px solid var(--blue);
+    background: var(--blue-bg); transition: transform .15s, box-shadow .15s, opacity .15s;
+  }
+  .card.human { border-left-color: var(--amber); background: var(--amber-bg); }
+  .card.done { opacity: .5; }
+  .card.active { transform: scale(1.02); box-shadow: 0 0 0 3px var(--blue), 0 0 22px #3b9eff88; opacity: 1; }
+  .card.human.active { box-shadow: 0 0 0 3px var(--amber), 0 0 26px #ffb020aa; }
+  .card .row { display: flex; align-items: center; gap: 8px; }
+  .card .num { font-weight: 900; font-size: 18px; color: var(--muted); width: 22px; }
+  .card .prim { font-weight: 800; font-size: 17px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chip { font-size: 12px; font-weight: 900; padding: 3px 8px; border-radius: 6px; letter-spacing: .5px; }
+  .chip.auto { background: var(--blue); color: #fff; }
+  .chip.human { background: var(--amber); color: #1a1000; }
+  .card .meta { font-size: 14px; color: #cfd8e6; margin: 4px 0 0 30px; }
+  .card .reason { font-size: 14px; color: var(--muted); margin: 3px 0 0 30px; font-style: italic; }
+  .card .bar { height: 4px; border-radius: 2px; background: #ffffff18; margin: 8px 0 0 30px; overflow: hidden; display: none; }
+  .card.active .bar { display: block; }
+  .card .bar i { display: block; height: 100%; width: 0; background: var(--blue); }
+  .card.human .bar i { background: var(--amber); }
+  .link { width: 3px; height: 12px; background: var(--line); margin-left: 24px; flex: none; }
+  .empty { color: var(--muted); font-size: 16px; padding: 20px 4px; }
+
+  /* ---------- KPIs ---------- */
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
+  .kpi .label { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 1.5px; font-weight: 700; }
+  .kpi .value { font-size: 64px; font-weight: 900; line-height: 1.05; font-variant-numeric: tabular-nums; }
+  .kpi .sub { font-size: 15px; color: var(--muted); margin-top: 2px; }
+  #kMult { color: var(--green); }
+  .timebar { display: flex; height: 16px; border-radius: 8px; overflow: hidden; background: #ffffff12; margin-top: 10px; }
+  .timebar .h { background: var(--amber); width: 0; }
+  .timebar .a { background: var(--blue); flex: 1; }
+  .times { display: flex; justify-content: space-between; font-size: 22px; font-weight: 800; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .times .hv { color: var(--amber); }
+  .times .tv { color: var(--text); }
+  .times small { display: block; font-size: 12px; color: var(--muted); font-weight: 700; letter-spacing: 1px; }
+  #alloyBadge {
+    display: inline-flex; align-items: center; gap: 10px; font-size: 24px; font-weight: 900; padding: 8px 16px;
+    border-radius: 999px; margin-top: 8px; background: #222a36; color: var(--muted);
+  }
+  #alloyBadge.SYNCED { background: #0f3a22; color: var(--green); }
+  #alloyBadge.UPLOADING { background: var(--blue-bg); color: var(--blue); animation: pulse .8s infinite; }
+  #alloyBadge.ERROR { background: #3a0f0f; color: var(--red); }
+  .modepill { font-size: 13px; font-weight: 900; padding: 4px 10px; border-radius: 6px; background: #222a36; color: var(--muted); }
+  .modepill.AUTO { background: var(--blue); color: #fff; }
+  .modepill.HUMAN_RECORD { background: var(--amber); color: #1a1000; }
+
+  footer {
+    padding: 8px 18px; border-top: 1px solid var(--line); background: var(--panel);
+    font-size: 14px; color: var(--muted); display: flex; gap: 24px;
+  }
+  footer kbd { background: #222a36; color: var(--text); padding: 1px 8px; border-radius: 5px; font-family: inherit; font-weight: 700; }
+  #toast {
+    position: fixed; top: 76px; left: 50%; transform: translateX(-50%); background: #222a36; color: var(--text);
+    padding: 10px 18px; border-radius: 10px; font-weight: 700; display: none; z-index: 10; border: 1px solid var(--line);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">LeKiwi <span>90/10</span></div>
+  <input id="prompt" type="text" autocomplete="off"
+         value="Pick up the water bottle and put it in the cardboard box"
+         placeholder="Describe a task, e.g. pick up the red cup and drop it in the bin">
+  <select id="manifest">
+    <option value="lekiwi">LeKiwi + SO-101 Live</option>
+    <option value="so101_stationary">Stationary SO-101 Dry-Run</option>
+  </select>
+  <button id="btnCompile">COMPILE</button>
+  <button id="btnStart">START LOOP</button>
+  <button id="btnStop">EMERGENCY STOP</button>
+  <div id="conn" class="dot" title="Server connection"></div>
+</header>
+
+<main>
+  <section>
+    <h2><span>Live Camera</span><span id="modePill" class="modepill">IDLE</span></h2>
+    <div id="videoWrap" class="video-wrap">
+      <img id="video" src="/video_feed" alt="live camera feed">
+      <div id="camTag">BASE CAM</div>
+      <div id="humanBanner">
+        HUMAN NEEDED — GRAB LEADER ARM
+        <small><kbd>SPACE</kbd> Done &nbsp;|&nbsp; <kbd>BACKSPACE</kbd> Retry</small>
+      </div>
+    </div>
+    <div id="statusLine">Connecting…</div>
+  </section>
+
+  <section>
+    <h2><span>Skill Graph</span><span id="autoPct"></span></h2>
+    <div id="summary"></div>
+    <div id="graph"><div class="empty">No plan yet. Type a task and press Compile.</div></div>
+  </section>
+
+  <section>
+    <h2>Results</h2>
+    <div class="kpi">
+      <div class="label">Episodes Collected</div>
+      <div class="value" id="kEpisodes">0</div>
+      <div class="sub" id="kRetries">0 retries</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Human Time vs Total Time</div>
+      <div class="times">
+        <div class="hv"><small>HUMAN</small><span id="kHuman">0s</span></div>
+        <div class="tv" style="text-align:right"><small>TOTAL</small><span id="kTotal">0s</span></div>
+      </div>
+      <div class="timebar"><div class="h" id="barHuman"></div><div class="a"></div></div>
+      <div class="sub" id="kAutoShare">Robot autonomous: —</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Throughput Multiplier</div>
+      <div class="value" id="kMult">—</div>
+      <div class="sub">Total time ÷ human time</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Alloy Sync</div>
+      <div id="alloyBadge" class="IDLE">● IDLE</div>
+      <div class="sub" id="alloyMsg">No uploads yet</div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span><kbd>SPACE</kbd> human done</span>
+  <span><kbd>BACKSPACE</kbd> retry human demo</span>
+  <span><kbd>ESC</kbd> emergency stop</span>
+  <span><kbd>ENTER</kbd> in prompt = compile</span>
+</footer>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+let planKey = "";
+let lastMode = "IDLE";
+let beepTimer = null;
+
+// ---------------- helpers ----------------
+function toast(msg, ms = 2500) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.style.display = "none"), ms);
+}
+function fmt(s) {
+  s = Math.max(0, Math.round(s || 0));
+  const m = Math.floor(s / 60), r = s % 60;
+  return m ? `${m}m ${String(r).padStart(2, "0")}s` : `${r}s`;
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+                               body: body ? JSON.stringify(body) : "{}" });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+  return data;
+}
+
+// ---------------- audio ----------------
+let audioCtx = null;
+function unlockAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  } catch (e) {}
+}
+document.addEventListener("pointerdown", unlockAudio);
+document.addEventListener("keydown", unlockAudio);
+function beep(freq = 880, dur = 0.16, when = 0) {
+  if (!audioCtx) return;
+  const t0 = audioCtx.currentTime + when;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = "square"; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(0.25, t0 + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(audioCtx.destination);
+  o.start(t0); o.stop(t0 + dur + 0.02);
+}
+function alertBeeps() { beep(880, .15, 0); beep(880, .15, .22); beep(1175, .25, .44); }
+
+// ---------------- buttons ----------------
+async function compile() {
+  const prompt = $("prompt").value.trim();
+  if (!prompt) { toast("Type a task first"); return; }
+  $("btnCompile").disabled = true; $("btnCompile").textContent = "COMPILING…";
+  try {
+    const plan = await post("/api/compile", { prompt, manifest: $("manifest").value });
+    toast(`Compiled ${plan.steps.length} steps`);
+  } catch (e) { toast("Compile failed: " + e.message, 4000); }
+  finally { $("btnCompile").disabled = false; $("btnCompile").textContent = "COMPILE"; }
+}
+async function start() {
+  try { await post("/api/start", { manifest: $("manifest").value }); }
+  catch (e) { toast("Start failed: " + e.message, 4000); }
+}
+async function estop() {
+  try { await post("/api/stop"); toast("EMERGENCY STOP"); }
+  catch (e) { toast("STOP FAILED: " + e.message, 6000); }
+}
+async function humanDone() {
+  try { const r = await post("/api/human_done"); if (r.ok) toast("Human demo saved ✓"); } catch (e) {}
+}
+async function humanRetry() {
+  try { const r = await post("/api/human_retry"); if (r.ok) toast("Retry: attempt discarded"); } catch (e) {}
+}
+$("btnCompile").onclick = compile;
+$("btnStart").onclick = start;
+$("btnStop").onclick = estop;
+$("prompt").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); compile(); } });
+
+// Global keys, ignored while typing in a text field
+document.addEventListener("keydown", (e) => {
+  const el = document.activeElement;
+  const typing = el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+  if (e.key === "Escape") { e.preventDefault(); if (typing) el.blur(); estop(); return; }
+  if (typing || e.repeat) return;
+  if (e.code === "Space" || e.key === " ") { e.preventDefault(); humanDone(); }
+  else if (e.key === "Backspace") { e.preventDefault(); humanRetry(); }
+});
+// Clicking anywhere outside the prompt gives keys back to the dashboard.
+document.addEventListener("pointerdown", (e) => {
+  if (e.target !== $("prompt") && document.activeElement === $("prompt")) $("prompt").blur();
+});
+
+// ---------------- rendering ----------------
+function renderPlan(s) {
+  const plan = s.plan;
+  if (!plan) {
+    $("graph").innerHTML = '<div class="empty">No plan yet. Type a task and press Compile.</div>';
+    $("summary").innerHTML = ""; $("autoPct").textContent = ""; return;
+  }
+  const src = s.plan_source || "";
+  const cls = src === "offline-demo" ? "offline" : (src.startsWith("gpt") ? "llm" : "");
+  const srcLabel = src === "offline-demo" ? "OFFLINE DEMO PLAN" : src.toUpperCase();
+  $("summary").innerHTML = `${esc(plan.task_summary)} <span class="src ${cls}">${esc(srcLabel)}</span>`;
+  $("autoPct").textContent = `~${plan.estimated_auto_pct}% AUTO`;
+  $("graph").innerHTML = plan.steps.map((st, i) => {
+    const human = st.mode === "HUMAN_RECORD";
+    const bits = [];
+    if (st.preset) bits.push(st.preset);
+    if (st.target_label) bits.push("🎯 " + esc(st.target_label));
+    bits.push("📷 " + st.camera_source);
+    if (human && st.skill_name) bits.push("💾 " + esc(st.skill_name));
+    return (i ? '<div class="link"></div>' : "") + `
+      <div class="card ${human ? "human" : ""}" id="step-${st.step_id}">
+        <div class="row">
+          <span class="num">${st.step_id}</span>
+          <span class="prim">${esc(st.primitive)}</span>
+          <span class="chip ${human ? "human" : "auto"}">${human ? "HUMAN" : "AUTO"}</span>
+        </div>
+        <div class="meta">${bits.join(" · ")}</div>
+        <div class="reason">${esc(st.reason)}</div>
+        <div class="bar"><i></i></div>
+      </div>`;
+  }).join("");
+}
+
+function render(s) {
+  // Plan (only rebuild when it changed)
+  const key = JSON.stringify([s.plan, s.plan_source]);
+  if (key !== planKey) { planKey = key; renderPlan(s); }
+
+  // Active step highlight
+  let passedActive = s.step_id == null;
+  document.querySelectorAll(".card").forEach((c) => {
+    const id = Number(c.id.slice(5));
+    const active = id === s.step_id;
+    c.classList.toggle("active", active);
+    c.classList.toggle("done", s.running && s.step_id != null && id < s.step_id);
+    if (active) {
+      c.querySelector(".bar i").style.width = (s.mode === "HUMAN_RECORD" ? 100 : Math.round(s.step_progress * 100)) + "%";
+      if (c.dataset.scrolled !== "1") { c.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+      c.dataset.scrolled = "1";
+    } else { c.dataset.scrolled = ""; }
+  });
+
+  // Mode, camera, banner
+  const human = s.mode === "HUMAN_RECORD";
+  $("videoWrap").classList.toggle("human", human);
+  $("modePill").textContent = s.mode === "HUMAN_RECORD" ? "HUMAN RECORD" : s.mode;
+  $("modePill").className = "modepill " + s.mode;
+  $("camTag").textContent = (s.active_camera || "base").toUpperCase() + " CAM";
+  const flags = [s.dry_run ? "DRY-RUN" : null, s.hardware ? "HARDWARE" : "SIMULATED"].filter(Boolean).join(" · ");
+  $("statusLine").innerHTML = `<b>${esc(s.status_text)}</b> &nbsp;·&nbsp; ${flags}`;
+
+  if (human && lastMode !== "HUMAN_RECORD") {
+    alertBeeps();
+    clearInterval(beepTimer);
+    beepTimer = setInterval(() => beep(880, .12), 4000);
+  }
+  if (!human && beepTimer) { clearInterval(beepTimer); beepTimer = null; }
+  lastMode = s.mode;
+
+  // Buttons
+  $("btnStart").disabled = s.running || !s.plan;
+  $("btnStart").textContent = s.running ? "RUNNING…" : "START LOOP";
+  if (document.activeElement !== $("manifest") && !s.running) $("manifest").value = s.manifest;
+
+  // KPIs
+  $("kEpisodes").textContent = s.episodes;
+  $("kRetries").textContent = `${s.retries} ${s.retries === 1 ? "retry" : "retries"}`;
+  $("kHuman").textContent = fmt(s.human_seconds);
+  $("kTotal").textContent = fmt(s.total_seconds);
+  const hp = s.total_seconds > 0 ? Math.min(100, (s.human_seconds / s.total_seconds) * 100) : 0;
+  $("barHuman").style.width = hp + "%";
+  $("kAutoShare").textContent = s.total_seconds > 0 ? `Robot autonomous: ${Math.round(100 - hp)}% of the time` : "Robot autonomous: —";
+  $("kMult").textContent = s.throughput_multiplier ? s.throughput_multiplier.toFixed(1) + "x" : "—";
+
+  const a = s.alloy || {};
+  $("alloyBadge").className = a.state || "IDLE";
+  const icon = { SYNCED: "✓", UPLOADING: "⇡", ERROR: "✕" }[a.state] || "●";
+  $("alloyBadge").textContent = `${icon} ${a.state || "IDLE"}`;
+  $("alloyMsg").textContent = `${a.message || ""}${a.uploaded ? ` · ${a.uploaded} uploaded` : ""}${a.simulated ? " · demo upload" : ""}`;
+}
+
+// ---------------- websocket ----------------
+let ws = null, retryMs = 500;
+function connect() {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onopen = () => { $("conn").classList.add("ok"); retryMs = 500; };
+  ws.onmessage = (ev) => { try { state = JSON.parse(ev.data); render(state); } catch (e) { console.error(e); } };
+  ws.onclose = () => {
+    $("conn").classList.remove("ok");
+    $("statusLine").innerHTML = "<b>Server disconnected, reconnecting…</b>";
+    setTimeout(connect, retryMs); retryMs = Math.min(5000, retryMs * 2);
+  };
+  ws.onerror = () => ws.close();
+}
+connect();
+
+// Keep the MJPEG stream alive if it drops.
+$("video").addEventListener("error", () => {
+  setTimeout(() => { $("video").src = "/video_feed?t=" + Date.now(); }, 1000);
+});
+</script>
+</body>
+</html>
