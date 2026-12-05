@@ -1,0 +1,30 @@
+[project]
+name = "movement-automation"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Adarsh Jain", email = "jadarsh00@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "alloy-sdk>=0.1.5",
+    "fastapi>=0.165.1",
+    "lerobot>=0.7.0",
+    "mcap>=1.7.0",
+    "numpy>=2.2.6",
+    "openai>=3.63.0",
+    "opencv-contrib-python>=5.1.0.95",
+    "opencv-python>=5.1.0.95",
+    "pydantic>=2.14.4",
+    "ultralytics>=8.4.123",
+    "uvicorn>=0.55.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+movement-automation = "movement_automation:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
